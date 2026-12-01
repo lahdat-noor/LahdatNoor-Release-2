@@ -1,0 +1,361 @@
+using Microsoft.CognitiveServices.Speech;
+using System;
+using System.Threading.Tasks;
+using UnityEngine;
+using System.Collections;
+using UnityEngine.Networking;
+
+/// <summary>
+/// Handles real-time Arabic speech recognition using Azure Cognitive Services.
+/// Manages microphone input, connection state, error recovery, and display output.
+/// </summary>
+public class ImamSTT : MonoBehaviour
+{
+    [Header("Azure Configuration")]
+    public string subscriptionKey = "YOUR_KEY";
+    public string region = "YOUR_REGION";
+
+    [Header("Supabase Realtime Broadcast")]
+    public string supabaseUrl = "https://oiffeqmclxydfohpsgmj.supabase.co";
+    public string apiKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im9pZmZlcW1jbHh5ZGZvaHBzZ21qIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzMyOTQ4NzIsImV4cCI6MjA4ODg3MDg3Mn0.1fz6UL7CQmse1F2HcIAhXdKoimxMBvwBOuxH6uxjWrg";
+    public string mosqueId = "mosque1";
+
+    [Header("Display Component")]
+    // Reference to the ArabicDisplay script responsible for rendering text on AR glasses
+    public ArabicDisplay arabicDisplay;
+
+    [Header("State Management")]
+    public PrayerStateManager stateManager; // اسحبي سكربت العقل المدبر هنا في الـ Inspector
+
+
+    // Azure Speech SDK recognizer instance
+    private SpeechRecognizer recognizer;
+
+    // Tracks whether continuous recognition is currently active
+    private bool isListening = false;
+
+    // Prevents multiple simultaneous initialization attempts
+    private bool isInitializing = false;
+
+    // Holds the latest partial (in-progress) recognition result
+    private string partialText = "";
+
+    // Holds the latest finalized recognition result
+    private string recognizedText = "";
+
+    // Used to detect changes in partial text to avoid redundant UI updates
+    private string lastPartialText = "";
+
+    // Stores the current error message to display on screen and log
+    private string errorMessage = "";
+
+    // Public accessor for partial text, used by ArabicDisplay to poll live results
+    public string CurrentPartialText => partialText;
+
+
+    /// <summary>
+    /// Configures and initializes the Azure SpeechRecognizer with Arabic language settings.
+    /// Sets up event handlers for partial results, final results, errors, and session end.
+    /// </summary>
+    private void InitializeRecognizer()
+    {
+        try
+        {
+            var config = SpeechConfig.FromSubscription(subscriptionKey, region);
+
+            // Target Saudi Arabic for Quranic recitation recognition
+            config.SpeechRecognitionLanguage = "ar-SA";
+
+            // Allow up to 15 seconds of initial silence before timing out
+            config.SetProperty(PropertyId.SpeechServiceConnection_InitialSilenceTimeoutMs, "15000");
+
+            // Wait 3 seconds of end silence before finalizing a result
+            // This helps capture complete Quranic verses without premature cutoff
+            config.SetProperty(
+                PropertyId.SpeechServiceConnection_EndSilenceTimeoutMs,
+                "500"
+            );
+
+            config.SetProperty(
+                PropertyId.Speech_SegmentationSilenceTimeoutMs,
+                "500"
+            );
+            recognizer = new SpeechRecognizer(config);
+
+            // --- ابدئي الاستبدال من هنا ---
+
+            // هذا الحدث الجديد (المراسل السريع) يرسل الكلمات فور نطقها
+            recognizer.Recognizing += (s, e) =>
+            {
+                partialText = e.Result.Text; // تحديث النص المؤقت في السكربت
+
+                if (e.Result.Reason == ResultReason.RecognizingSpeech)
+                {
+                    // تنظيف النص الحي وإرساله فوراً للعقل المدبر للتزامن اللحظي
+                    string liveCleanText = PrayerTextNormalizer.Clean(e.Result.Text);
+
+                    if (stateManager != null && !string.IsNullOrEmpty(liveCleanText))
+                    {
+                        stateManager.ProcessImamSpeech(liveCleanText);
+                    }
+                }
+            };
+
+            // هذا الحدث الأصلي (المدقق اللغوي) يرسل النص النهائي بعد السكوت
+            recognizer.Recognized += (s, e) =>
+            {
+                if (e.Result.Reason == ResultReason.RecognizedSpeech)
+                {
+                    string rawText = e.Result.Text;
+                    string cleanText = PrayerTextNormalizer.Clean(rawText);
+
+                    Debug.Log("Final Recognized Text: " + cleanText);
+                    partialText = ""; // تصفير النص المؤقت
+
+                    if (!string.IsNullOrEmpty(cleanText))
+                    {
+                        // إرسال النص النهائي المصحح للتأكد من دقة الآيات في النظارة
+                        if (stateManager != null)
+                        {
+                            stateManager.ProcessImamSpeech(cleanText);
+                        }
+                    }
+                }
+                else if (e.Result.Reason == ResultReason.NoMatch)
+                {
+                    Debug.LogWarning("NOMATCH: Speech could not be recognized.");
+                }
+            };
+
+            // --- انتهى الاستبدال هنا ---
+
+            // Fires when recognition is canceled, typically due to network or auth errors
+            recognizer.Canceled += (s, e) =>
+            {
+                if (e.Reason == CancellationReason.Error)
+                {
+                    Debug.LogError($"Recognition canceled due to error: {e.ErrorDetails}");
+                    errorMessage = "انقطع الاتصال.. جاري إعادة الربط...";
+                }
+                isListening = false;
+            };
+
+            // Fires when the recognition session ends cleanly
+            recognizer.SessionStopped += (s, e) =>
+            {
+                Debug.Log("Recognition session stopped.");
+                isListening = false;
+            };
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"Failed to initialize Azure: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Starts continuous speech recognition.
+    /// Validates microphone availability, disposes any existing recognizer,
+    /// reinitializes, and begins listening.
+    /// </summary>
+    public async void StartListening()
+    {
+        // Prevent overlapping start calls
+        if (isInitializing) return;
+        isInitializing = true;
+        errorMessage = "";
+
+        // 1. فحص توفر الإنترنت أولاً قبل التشغيل
+        if (Application.internetReachability == NetworkReachability.NotReachable)
+        {
+            errorMessage = "انقطع الاتصال.. تأكد من شبكة الإنترنت.";
+            Debug.LogError(errorMessage);
+
+            // إرسال الخطأ للشاشة فوراً
+            if (arabicDisplay != null)
+                arabicDisplay.ShowError("<color=red>" + errorMessage + "</color>");
+
+            isInitializing = false;
+            return;
+        }
+
+        // 2. فحص توفر المايكروفون
+        if (Microphone.devices.Length == 0)
+        {
+            errorMessage = "خطأ: لم يتم العثور على ميكروفون!";
+            Debug.LogError("Error: No microphone found!");
+
+            // إرسال الخطأ للشاشة فوراً
+            if (arabicDisplay != null)
+                arabicDisplay.ShowError("<color=red>" + errorMessage + "</color>");
+
+            isInitializing = false;
+            return;
+        }
+
+        // Dispose previous recognizer instance to avoid resource conflicts
+        if (recognizer != null)
+        {
+            try { recognizer.Dispose(); } catch { }
+            recognizer = null;
+        }
+
+        // Reinitialize with fresh configuration
+        InitializeRecognizer();
+
+        if (recognizer != null)
+        {
+            try
+            {
+                await recognizer.StartContinuousRecognitionAsync();
+                isListening = true;
+                errorMessage = "";
+                Debug.Log("Listening started successfully.");
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"Failed to start recognition: {ex.Message}");
+                errorMessage = "خطأ تقني في تشغيل الخدمة.";
+
+                // إرسال الخطأ للشاشة فوراً
+                if (arabicDisplay != null)
+                    arabicDisplay.ShowError("<color=red>" + errorMessage + "</color>");
+            }
+        }
+        isInitializing = false;
+    }
+
+    /// <summary>
+    /// Stops the active continuous recognition session gracefully.
+    /// </summary>
+    public async Task StopListeningAsync()
+    {
+        errorMessage = "";
+        if (isListening && recognizer != null)
+        {
+            await recognizer.StopContinuousRecognitionAsync();
+            isListening = false;
+            Debug.Log("Listening stopped successfully.");
+        }
+        else
+        {
+            Debug.LogWarning("StopListening called but recognizer was not active.");
+        }
+    }
+
+    void Update()
+    {
+        if (!Application.isEditor)
+        {
+            bool isNetAvailable = Application.internetReachability != NetworkReachability.NotReachable;
+            bool isMicAvailable = Microphone.devices.Length > 0;
+
+            // Detect mid-session disconnection and flag appropriate error
+            if (isListening && (!isNetAvailable || !isMicAvailable))
+            {
+                errorMessage = !isMicAvailable
+                    ? "خطأ: تم فصل المايكروفون!"
+                    : "انقطع الاتصال.. جاري إعادة الربط...";
+                Debug.LogWarning($"Connection issue detected: {errorMessage}");
+
+                // التعديل هنا: نرسل الخطأ للدالة الجديدة ليعرض باللون الأحمر
+                if (arabicDisplay != null)
+                    arabicDisplay.ShowError("<color=red>" + errorMessage + "</color>");
+
+                isListening = false;
+            }
+            // Auto-restart listening when connection and microphone are restored
+            if (!isListening && !isInitializing
+                && isNetAvailable && isMicAvailable
+                && !string.IsNullOrEmpty(errorMessage))
+            {
+                Debug.Log("Connection restored. Restarting listening automatically.");
+                errorMessage = "";
+
+                // التعديل هنا: ننظف الشاشة من رسالة الخطأ فوراً أول ما يشبك المايك
+                if (arabicDisplay != null)
+                    arabicDisplay.ClearTextData();
+
+                StartListening();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ensures the recognizer is properly stopped and disposed when the GameObject is destroyed.
+    /// Prevents memory leaks and dangling Azure connections.
+    /// </summary>
+    async void OnDestroy()
+    {
+        if (recognizer != null)
+        {
+            try
+            {
+                if (isListening) await recognizer.StopContinuousRecognitionAsync();
+                recognizer.Dispose();
+                Debug.Log("Recognizer disposed.");
+            }
+            catch { }
+        }
+    }
+    public async void StopListening()
+{
+    errorMessage = "";
+
+    if (isListening && recognizer != null)
+    {
+        await recognizer.StopContinuousRecognitionAsync();
+        isListening = false;
+        Debug.Log("STT Stopped.");
+    }
+    else
+    {
+        Debug.LogWarning("StopListening called but recognizer was not active.");
+    }
+}
+ void SendToRealtimeBroadcast(string text)
+    {
+        StartCoroutine(SendRealtimeCoroutine(text));
+    }
+
+    IEnumerator SendRealtimeCoroutine(string text)
+    {
+        string realtimeUrl = supabaseUrl + "/realtime/v1/api/broadcast";
+
+        string json = @"{
+        ""messages"": [
+            {
+                ""topic"": ""mosque-" + mosqueId + @""",
+                ""event"": ""prayer_text"",
+                ""payload"": {
+                    ""text"": """ + text + @""",
+                    ""mosque_id"": """ + mosqueId + @"""
+                }
+            }
+        ]
+    }";
+
+        UnityWebRequest request = new UnityWebRequest(realtimeUrl, "POST");
+
+        byte[] bodyRaw = System.Text.Encoding.UTF8.GetBytes(json);
+        request.uploadHandler = new UploadHandlerRaw(bodyRaw);
+        request.downloadHandler = new DownloadHandlerBuffer();
+
+        request.SetRequestHeader("Content-Type", "application/json");
+        request.SetRequestHeader("apikey", apiKey);
+        request.SetRequestHeader("Authorization", "Bearer " + apiKey);
+
+        yield return request.SendWebRequest();
+
+        if (request.result == UnityWebRequest.Result.Success)
+        {
+            Debug.Log("Realtime text sent: " + text);
+        }
+        else
+        {
+            Debug.LogError("Realtime send error: " + request.error);
+            Debug.LogError("Response: " + request.downloadHandler.text);
+        }
+    }
+    
+}

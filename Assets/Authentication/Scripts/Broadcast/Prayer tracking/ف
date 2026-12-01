@@ -1,0 +1,390 @@
+using System.Text.RegularExpressions;
+using UnityEngine;
+
+public class AyahSyncManager : MonoBehaviour
+{
+    [Header("Database Manager")]
+    public DatabaseManager databaseManager;
+
+    [Header("Current Recitation")]
+    public int currentSurahNumber = 1;
+    public int currentAyahNumber = 1;
+    public int currentSegmentIndex = 0;
+
+    [Header("Sync Settings")]
+    public int wordsPerSegment = 5;
+    public int lookBackAyahs = 1;
+    public int lookAheadAyahs = 2;
+
+    [Header("Surah Detection")]
+    public bool isDetectingNewSurah = true; // يفتح البحث العام فقط عند بداية سورة جديدة
+
+    private string lastDisplayedKey = "";
+
+    private string[] ambiguousOpenings =
+    {
+        "الحمد لله",
+        "الم",
+        "حم",
+        "قل",
+        "اذا",
+        "يا ايها",
+        "تبارك"
+    };
+    // هل نحن بعد الفاتحة؟
+private bool isAfterFatiha = false;
+
+// هل نحتاج نقرر السورة؟
+private bool shouldDecideSurah = false;
+
+TryGetDisplayText(string recognizedText, bool isFinal)
+{
+    if (string.IsNullOrWhiteSpace(recognizedText))
+        return null;
+
+    if (databaseManager == null)
+    {
+        Debug.LogWarning("DatabaseManager not assigned");
+        return null;
+    }
+
+    string normalizedInput = NormalizeArabic(recognizedText);
+
+    // ==========================================
+    // بعد الفاتحة: نقرر
+    // ==========================================
+    if (shouldDecideSurah)
+{
+    AyahMatch newSurahMatch = FindMatchInAllQuran(normalizedInput);
+
+    if (newSurahMatch.hasMatch)
+    {
+        Debug.Log("NEW SURAH after Fatiha: " + newSurahMatch.surah);
+
+        shouldDecideSurah = false;
+        isAfterFatiha = false;
+
+        return ApplyMatchAndReturnText(newSurahMatch);
+    }
+
+    return null;
+}
+
+        AyahMatch newSurahMatch = FindMatchInAllQuran(normalizedInput);
+
+        if (newSurahMatch.hasMatch)
+        {
+            Debug.Log("NEW SURAH after Fatiha: " + newSurahMatch.surah);
+
+            shouldDecideSurah = false;
+            isAfterFatiha = false;
+
+            return ApplyMatchAndReturnText(newSurahMatch);
+        }
+
+        return null;
+    }
+
+    // الوضع الطبيعي
+    AyahMatch match = FindMatchInCurrentSurah(normalizedInput);
+
+    if (!match.hasMatch && isDetectingNewSurah)
+    {
+        match = FindMatchInAllQuran(normalizedInput);
+    }
+
+    if (!match.hasMatch)
+        return null;
+
+    return ApplyMatchAndReturnText(match);
+}
+
+private string ApplyMatchAndReturnText(AyahMatch match)
+{
+    string key = $"{match.surah}:{match.ayah}:{match.segment}";
+
+    if (key == lastDisplayedKey)
+        return null;
+
+    lastDisplayedKey = key;
+
+    bool changedSurah = match.surah != currentSurahNumber;
+
+    currentSurahNumber = match.surah;
+    currentAyahNumber = match.ayah;
+    currentSegmentIndex = match.segment + 1;
+
+    if (changedSurah)
+    {
+        isDetectingNewSurah = false;
+        Debug.Log($"Surah locked: {currentSurahNumber}");
+    }
+
+    int segmentCount = SplitToSegments(match.fullAyahText, wordsPerSegment).Length;
+
+    if (currentSegmentIndex >= segmentCount)
+    {
+        currentSegmentIndex = 0;
+        currentAyahNumber++;
+
+        int ayahCount = databaseManager.GetAyahCount(currentSurahNumber);
+        if (currentAyahNumber > ayahCount)
+        {
+            StartNewSurahDetection();
+        }
+    }
+
+    Debug.Log("MATCHED FROM DB: " + match.displayText);
+
+    return match.displayText;
+}
+
+    private AyahMatch FindMatchInCurrentSurah(string normalizedInput)
+    {
+        AyahMatch bestMatch = new AyahMatch();
+
+        int ayahCount = databaseManager.GetAyahCount(currentSurahNumber);
+
+        if (ayahCount <= 0)
+            return bestMatch;
+
+        int startAyah = Mathf.Max(1, currentAyahNumber - lookBackAyahs);
+        int endAyah = Mathf.Min(ayahCount, currentAyahNumber + lookAheadAyahs);
+
+        for (int ayah = startAyah; ayah <= endAyah; ayah++)
+        {
+            string ayahText = databaseManager.GetAyahText(currentSurahNumber, ayah);
+
+            if (string.IsNullOrWhiteSpace(ayahText))
+                continue;
+
+            string[] segments = SplitToSegments(ayahText, wordsPerSegment);
+
+            int segmentStart = (ayah == currentAyahNumber) ? currentSegmentIndex : 0;
+
+            for (int segment = segmentStart; segment < segments.Length; segment++)
+            {
+                string normalizedSegment = NormalizeArabic(segments[segment]);
+
+                if (IsMatch(normalizedInput, normalizedSegment))
+                {
+                    bestMatch.hasMatch = true;
+                    bestMatch.surah = currentSurahNumber;
+                    bestMatch.ayah = ayah;
+                    bestMatch.segment = segment;
+                    bestMatch.displayText = segments[segment];
+                    bestMatch.fullAyahText = ayahText;
+                    return bestMatch;
+                }
+            }
+        }
+
+        return bestMatch;
+    }
+
+    private AyahMatch FindMatchInAllQuran(string normalizedInput)
+    {
+        AyahMatch bestMatch = new AyahMatch();
+
+        string[] inputWords = normalizedInput.Split(' ');
+
+        if (inputWords.Length < 4)
+            return bestMatch;
+
+        for (int surah = 1; surah <= 114; surah++)
+        {
+            int ayahCount = databaseManager.GetAyahCount(surah);
+
+            for (int ayah = 1; ayah <= ayahCount; ayah++)
+            {
+                string ayahText = databaseManager.GetAyahTextIfExists(surah, ayah);
+
+                if (string.IsNullOrWhiteSpace(ayahText))
+                    continue;
+
+                string[] segments = SplitToSegments(ayahText, wordsPerSegment);
+
+                for (int segment = 0; segment < segments.Length; segment++)
+                {
+                    string normalizedSegment = NormalizeArabic(segments[segment]);
+
+                    if (IsStrongMatch(normalizedInput, normalizedSegment))
+                    {
+                        bestMatch.hasMatch = true;
+                        bestMatch.surah = surah;
+                        bestMatch.ayah = ayah;
+                        bestMatch.segment = segment;
+                        bestMatch.displayText = segments[segment];
+                        bestMatch.fullAyahText = ayahText;
+
+                        Debug.Log($"NEW SURAH DETECTED: {surah}");
+
+                        return bestMatch;
+                    }
+                }
+            }
+        }
+
+        return bestMatch;
+    }
+
+   private bool IsMatch(string input, string expectedSegment)
+{
+    if (string.IsNullOrWhiteSpace(input) || string.IsNullOrWhiteSpace(expectedSegment))
+        return false;
+
+    string[] expectedWords = expectedSegment.Split(' ');
+
+    if (expectedWords.Length == 1)
+        return input.Contains(expectedWords[0]);
+
+    // داخل نفس السورة: أي كلمتين متتاليتين تكفي
+    for (int i = 0; i < expectedWords.Length - 1; i++)
+    {
+        string trigger = expectedWords[i] + " " + expectedWords[i + 1];
+
+        if (input.Contains(trigger))
+            return true;
+    }
+
+    return false;
+}
+
+    private bool IsStrongMatch(string input, string expectedSegment)
+{
+    if (string.IsNullOrWhiteSpace(input) || string.IsNullOrWhiteSpace(expectedSegment))
+        return false;
+
+    string[] inputWords = input.Split(' ');
+    string[] expectedWords = expectedSegment.Split(' ');
+
+    // لا نكتشف سورة جديدة من كلمة أو كلمتين
+    if (inputWords.Length < 3)
+        return false;
+
+    int requiredWords = 3;
+
+    // "الحمد لله الذي" تتكرر، فنحتاج كلمة رابعة
+    if (input.StartsWith("الحمد لله"))
+        requiredWords = 4;
+
+    if (inputWords.Length < requiredWords || expectedWords.Length < requiredWords)
+        return false;
+
+    // نبحث عن أي 3/4 كلمات متتالية داخل المقطع
+    for (int i = 0; i <= expectedWords.Length - requiredWords; i++)
+    {
+        string trigger = "";
+
+        for (int j = 0; j < requiredWords; j++)
+            trigger += expectedWords[i + j] + " ";
+
+        trigger = trigger.Trim();
+
+        if (input.Contains(trigger))
+            return true;
+    }
+
+    return false;
+}
+
+    private bool IsAmbiguousStart(string input)
+    {
+        foreach (var word in ambiguousOpenings)
+        {
+            if (input.StartsWith(word))
+                return true;
+        }
+        return false;
+    }
+
+    private string[] SplitToSegments(string ayah, int wordsPerPart)
+    {
+        if (string.IsNullOrWhiteSpace(ayah))
+            return new string[0];
+
+        string[] words = ayah.Split(' ');
+        int segmentCount = Mathf.CeilToInt((float)words.Length / wordsPerPart);
+
+        string[] segments = new string[segmentCount];
+
+        for (int i = 0; i < segmentCount; i++)
+        {
+            int start = i * wordsPerPart;
+            int count = Mathf.Min(wordsPerPart, words.Length - start);
+            segments[i] = string.Join(" ", words, start, count);
+        }
+
+        return segments;
+    }
+
+    private string NormalizeArabic(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+            return "";
+
+        text = text.Replace("أ", "ا")
+                   .Replace("إ", "ا")
+                   .Replace("آ", "ا")
+                   .Replace("ى", "ي")
+                   .Replace("ة", "ه");
+
+        text = Regex.Replace(text, @"[\u064B-\u065F\u0670]", "");
+        text = Regex.Replace(text, @"[^\u0600-\u06FF\s]", "");
+        text = Regex.Replace(text, @"\s+", " ").Trim();
+
+        return text;
+    }
+
+    public void SetSurah(int surahNumber, int startAyah = 1)
+    {
+        currentSurahNumber = surahNumber;
+        currentAyahNumber = startAyah;
+        currentSegmentIndex = 0;
+        lastDisplayedKey = "";
+        isDetectingNewSurah = false;
+
+        Debug.Log($"AyahSyncManager: Surah set to {surahNumber}, starting from ayah {startAyah}");
+    }
+
+    public void StartNewSurahDetection()
+    {
+        isDetectingNewSurah = true;
+        currentAyahNumber = 1;
+        currentSegmentIndex = 0;
+        lastDisplayedKey = "";
+
+        Debug.Log("AyahSyncManager: New surah detection enabled.");
+    }
+
+    public void ResetSync()
+    {
+        currentSurahNumber = 1;
+        currentAyahNumber = 1;
+        currentSegmentIndex = 0;
+        lastDisplayedKey = "";
+        isDetectingNewSurah = true;
+
+        Debug.Log("AyahSyncManager: Sync reset.");
+    }
+
+    private struct AyahMatch
+    {
+        public bool hasMatch;
+        public int surah;
+        public int ayah;
+        public int segment;
+        public string displayText;
+        public string fullAyahText;
+    }
+    
+
+public void PrepareForPostFatiha()
+{
+    isAfterFatiha = true;
+    shouldDecideSurah = true;
+
+    Debug.Log("🚀 Ready to decide next surah after Fatiha");
+}
+
+

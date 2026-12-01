@@ -1,0 +1,5 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+LocalPackages/com.xreal.xr.tar.gz filter=lfs diff=lfs merge=lfs -text
+Assets/Firebase/Plugins/x86_64/FirebaseCppApp-13_17_0.bundle filter=lfs diff=lfs merge=lfs -text
+Assets/StreamingAssets/encoder.int8.onnx filter=lfs diff=lfs merge=lfs -text

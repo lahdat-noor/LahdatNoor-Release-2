@@ -1,0 +1,7 @@
+GeneratedMethods.cs
+compile_current.rsp
+*.dll
+*.pdb
+*.exe
+*.log
+__pycache__/

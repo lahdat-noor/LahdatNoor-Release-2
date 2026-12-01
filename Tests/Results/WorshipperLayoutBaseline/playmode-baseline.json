@@ -1,0 +1,12 @@
+[
+  {
+    "name": "Repeated PRAYER_EVENT: old timer cannot clear newer phrase; expiry retains Quran without re-enabling it",
+    "status": "PASS",
+    "details": "Executed in Play Mode using real Time.unscaledTimeAsDouble and actual overlay components."
+  },
+  {
+    "name": "Play Mode Basmala appearance/restoration",
+    "status": "PASS",
+    "details": "Real receiver/renderer visibility assertions."
+  }
+]

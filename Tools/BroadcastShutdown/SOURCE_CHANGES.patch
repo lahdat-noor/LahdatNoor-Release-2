@@ -1,0 +1,1081 @@
+--- Assets/Authentication/Scripts/Annoucement/SceneNavigator.cs
++++ Assets/Authentication/Scripts/Annoucement/SceneNavigator.cs
+@@ -16,12 +16,19 @@
+         StartCoroutine(GoHomeAfterBroadcastStop());
+     }
+ 
++    /// <summary>Navigates only after verified broadcast shutdown; failed cleanup retains the current scene.</summary>
+     private IEnumerator GoHomeAfterBroadcastStop()
+     {
+         if (!string.IsNullOrEmpty(homeSceneName))
+         {
+             ImamBroadcastSessionManager broadcast = FindFirstObjectByType<ImamBroadcastSessionManager>();
+             if (broadcast != null) yield return broadcast.StopBroadcastAndWait();
++            // Keep the original owner credentials available for an unresolved cleanup retry.
++            if (broadcast != null && !broadcast.IsBroadcastShutdownComplete)
++            {
++                navigationInProgress = false;
++                yield break;
++            }
+             // 💡 استخدام شاشة التحميل التابعة لـ GlobalUIManager عند الانتقال بين المشاهد
+             if (GlobalUIManager.Instance != null)
+             {
+--- Assets/Authentication/Scripts/AutSc/LogoutManager.cs
++++ Assets/Authentication/Scripts/AutSc/LogoutManager.cs
+@@ -5,7 +5,7 @@
+ /// <summary>
+ /// Coordinates the existing logout UI with bounded active-broadcast shutdown before clearing
+ /// session state. Publication teardown must retain its authenticated identity until the stop
+-/// sequence has completed.
++/// sequence has been verified. Failed attempts retain the session and allow logout to be retried.
+ /// </summary>
+ public class LogoutManager : MonoBehaviour
+ {
+@@ -20,7 +20,8 @@
+ 
+     /// <summary>
+     /// Waits for the broadcast manager stop boundary before continuing logout/session cleanup. The wait
+-    /// is bounded by existing lifecycle policy and is not proof of final Worshipper delivery.
++    /// is bounded; unconfirmed shutdown cancels logout without clearing credentials. Final Worshipper
++    /// delivery is not acknowledged by this boundary.
+     /// </summary>
+     private IEnumerator LogoutAfterBroadcastStop()
+     {
+@@ -28,6 +29,12 @@
+ 
+         ImamBroadcastSessionManager broadcast = FindFirstObjectByType<ImamBroadcastSessionManager>();
+         if (broadcast != null) yield return broadcast.StopBroadcastAndWait();
++        // Keep the original owner credentials available for an unresolved cleanup retry.
++        if (broadcast != null && !broadcast.IsBroadcastShutdownComplete)
++        {
++            logoutInProgress = false;
++            yield break;
++        }
+ 
+         PlayerPrefs.SetInt("just_logged_out", 1);
+         PlayerPrefs.SetInt("is_logged_in", 0);
+--- Assets/Authentication/Scripts/Broadcast/ImamBroadcastSessionManager.cs
++++ Assets/Authentication/Scripts/Broadcast/ImamBroadcastSessionManager.cs
+@@ -10,7 +10,7 @@
+ /// capture. Startup and stop generations prevent late asynchronous work from reviving a cancelled
+ /// broadcast. Database activation alone is not recognition or publication readiness.
+ /// </summary>
+-public class ImamBroadcastSessionManager : MonoBehaviour
++public partial class ImamBroadcastSessionManager : MonoBehaviour
+ {
+     public GameObject startButton;
+     public GameObject stopButton;
+@@ -29,7 +29,7 @@
+     private bool broadcastDatabaseStartSucceeded = false;
+     private string activatedBroadcastSessionId = "";
+ 
+-    // Prevent overlapping Stop/Start requests and a late DB activation after Stop.
++    // Remote cleanup gates Start independently of the bounded attempt's loading state.
+     private bool isBroadcastStopping = false;
+     private bool broadcastStartRequestInProgress = false;
+     private bool quitAfterPublishingStop;
+@@ -39,11 +39,15 @@
+     private bool sceneExitStopPending;
+ 
+     private void OnEnable() { Application.wantsToQuit += WaitBeforeApplicationQuit; }
+-    private void OnDisable() { Application.wantsToQuit -= WaitBeforeApplicationQuit; }
++    private void OnDisable()
++    {
++        Application.wantsToQuit -= WaitBeforeApplicationQuit;
++        SuspendShutdownAttempt();
++    }
+ 
+     private bool WaitBeforeApplicationQuit()
+     {
+-        if (quitAfterPublishingStop || (!isBroadcastStartingOrActive && !isBroadcastStopping &&
++        if (quitAfterPublishingStop || (!shutdownCleanupRequired && !activationMayExist && !isBroadcastStartingOrActive && !isBroadcastStopping &&
+             (imamAudioCapture == null || !imamAudioCapture.IsServerQuranPublishingStopPending)))
+             return true;
+         if (!quitStopStarted)
+@@ -57,6 +61,7 @@
+     private IEnumerator StopThenQuit()
+     {
+         yield return StopBroadcastAndWait();
++        if (!IsBroadcastShutdownComplete) { quitStopStarted = false; yield break; }
+         quitAfterPublishingStop = true;
+         Application.Quit();
+     }
+@@ -368,6 +373,7 @@
+ 
+     private void OnDestroy()
+     {
++        GlobalUIManager.Instance?.ReleaseLoading(this);
+         // Remove listeners when this object is destroyed
+         // to avoid duplicated button calls.
+         if (confirmManualStartButton != null)
+@@ -1699,7 +1705,7 @@
+     {
+         if (!TryValidateBroadcastPrayerSelection(sessionPrayerName, sessionGregorianDate,
+             requestedStructureMode, intentionallyUnspecifiedStructure, out error)) return false;
+-        if (isBroadcastStartingOrActive || isBroadcastStopping || sceneExitInProgress)
++        if (isBroadcastStartingOrActive || isBroadcastStopping || shutdownCleanupRequired || sceneExitInProgress)
+         { error = "Another broadcast is starting, active or stopping."; return false; }
+         if (imamAudioCapture == null || !imamAudioCapture.UnifiedRC1PrayerContextEnabled)
+         { error = "Authenticated Prayer Context initialization is required for a selected prayer."; return false; }
+@@ -1733,7 +1739,7 @@
+         string requestedStructureMode = "PLANNED",
+         bool intentionallyUnspecifiedStructure = false)
+     {
+-        if (isBroadcastStartingOrActive || isBroadcastStopping || sceneExitInProgress)
++        if (isBroadcastStartingOrActive || isBroadcastStopping || shutdownCleanupRequired || sceneExitInProgress)
+         {
+             Debug.LogWarning(
+                 "Cannot start broadcast while another broadcast is starting, active or stopping."
+@@ -1874,7 +1880,7 @@
+     /// Orders readiness and side effects: HTTP session preparation, capability check, database
+     /// activation, exact publication registration, context/PCM acknowledgement, then microphone
+     /// capture. Each asynchronous boundary rechecks the startup generation; failures use existing
+-    /// rollback and UI restoration. Preparation does not open the prayer PCM socket; context
++    /// verified shutdown after activation, or UI restoration before activation. Preparation does not open the prayer PCM socket; context
+     /// initialization does that later.
+     /// </summary>
+     private IEnumerator StartBroadcastAfterFastConformerReady(int generation)
+@@ -1935,11 +1941,7 @@
+             if (!contextOk)
+             {
+                 Debug.LogError("[PrayerContext] " + contextError);
+-                // Block another start/Stop while the existing activation is rolled back.
+-                isBroadcastStopping = true;
+-                yield return StartCoroutine(DeactivateBroadcastSessionAfterStartFailure());
+-                isBroadcastStopping = false;
+-                RestoreStartUIAfterFailedStart();
++                StopBroadcast();
+                 yield break;
+             }
+         }
+@@ -1949,10 +1951,7 @@
+         if (!imamAudioCapture.TryStartCapture())
+         {
+             Debug.LogError("[ImamBroadcastSessionManager] Microphone capture could not start after all start gates passed.");
+-            isBroadcastStopping = true;
+-            yield return StartCoroutine(DeactivateBroadcastSessionAfterStartFailure());
+-            isBroadcastStopping = false;
+-            RestoreStartUIAfterFailedStart();
++            StopBroadcast();
+             yield break;
+         }
+ 
+@@ -1976,10 +1975,7 @@
+         if (!imamAudioCapture.IsRecording)
+         {
+             Debug.LogError("[ImamBroadcastSessionManager] Microphone did not become live after the broadcast session became active.");
+-            isBroadcastStopping = true;
+-            yield return StartCoroutine(DeactivateBroadcastSessionAfterStartFailure());
+-            isBroadcastStopping = false;
+-            RestoreStartUIAfterFailedStart();
++            StopBroadcast();
+             yield break;
+         }
+ 
+@@ -1995,55 +1991,16 @@
+     }
+ 
+     /// <summary>
+-    /// Rolls back the activated broadcast through the existing identity-scoped failure path. This is
+-    /// cleanup after an incomplete start, not permission to skip publication registration or pretend
+-    /// recognition succeeded.
+-    /// </summary>
+-    private IEnumerator DeactivateBroadcastSessionAfterStartFailure()
+-    {
+-        if (!broadcastDatabaseStartSucceeded) yield break;
+-
+-        string rollbackUrl =
+-            url +
+-            "?mosque_id=eq." + mosqueId +
+-            "&imam_id=eq." + imamId +
+-            "&status=eq.active";
+-
+-        string json = "{\"status\":\"inactive\"}";
+-        if (imamAudioCapture != null && imamAudioCapture.UnifiedRC1PrayerContextEnabled &&
+-            !string.IsNullOrEmpty(activatedBroadcastSessionId))
+-            rollbackUrl += "&id=eq." + UnityWebRequest.EscapeURL(activatedBroadcastSessionId);
+-        UnityWebRequest request = new UnityWebRequest(rollbackUrl, "PATCH");
+-        if (imamAudioCapture != null && imamAudioCapture.UnifiedRC1PrayerContextEnabled) request.timeout = 15;
+-        byte[] bodyRaw = System.Text.Encoding.UTF8.GetBytes(json);
+-        request.uploadHandler = new UploadHandlerRaw(bodyRaw);
+-        request.downloadHandler = new DownloadHandlerBuffer();
+-        request.SetRequestHeader("Content-Type", "application/json");
+-        request.SetRequestHeader("apikey", apiKey);
+-        request.SetRequestHeader("Authorization", "Bearer " + apiKey);
+-
+-        yield return request.SendWebRequest();
+-
+-        if (request.result == UnityWebRequest.Result.Success)
+-        {
+-            Debug.Log("[Broadcast Start Gate] Rolled back active broadcast session after microphone start failure.");
+-        }
+-        else
+-        {
+-            Debug.LogWarning(
+-                "[Broadcast Start Gate] Could not roll back active broadcast session after start failure: " +
+-                request.error
+-            );
+-        }
+-
+-        broadcastDatabaseStartSucceeded = false;
+-    }
+-
+-    /// <summary>
+-    /// Restores the Start button when the broadcast cannot begin.
++    /// Restores pre-activation failures immediately. Once activation may exist, verified shutdown
++    /// owns cleanup and keeps Start blocked until the original remote session is inactive.
+     /// </summary>
+     private void RestoreStartUIAfterFailedStart()
+     {
++        if (activationMayExist)
++        {
++            StopBroadcast();
++            return;
++        }
+         broadcastStartupGeneration++;
+         isBroadcastStartingOrActive = false;
+         activeBroadcastDisplayName = "";
+@@ -2080,18 +2037,23 @@
+ 
+     private void RecordActivatedBroadcastId(string response)
+     {
+-        activatedBroadcastSessionId = "";
+         try
+         {
+             BroadcastSessionRecord[] records = JsonHelper.FromJson<BroadcastSessionRecord>(response);
+             if (records != null && records.Length == 1 && records[0].id > 0)
+-                activatedBroadcastSessionId = records[0].id.ToString(System.Globalization.CultureInfo.InvariantCulture);
++            {
++                string returnedId = records[0].id.ToString(System.Globalization.CultureInfo.InvariantCulture);
++                if (string.IsNullOrEmpty(activatedBroadcastSessionId) || activatedBroadcastSessionId == returnedId)
++                    activatedBroadcastSessionId = returnedId;
++                else
++                    Debug.LogError("[QuranSession] Activation returned a different identity; retaining the requested ID.");
++            }
+             else
+-                Debug.LogWarning("[QuranSession] Database activation did not return exactly one broadcast ID; Unity fallback retained.");
++                Debug.LogWarning("[QuranSession] Database activation identity unconfirmed; retaining any known exact ID for cleanup.");
+         }
+         catch (Exception)
+         {
+-            Debug.LogWarning("[QuranSession] Could not parse activated broadcast ID; Unity fallback retained.");
++            Debug.LogWarning("[QuranSession] Activation response invalid; retaining any known exact ID for cleanup.");
+         }
+     }
+ 
+@@ -2104,92 +2066,103 @@
+     private IEnumerator StartBroadcastCoroutine()
+     {
+         broadcastStartRequestInProgress = true;
+-
+-        // أولاً: نتحقق هل توجد جلسة سابقة لهذا المسجد والإمام
+-        string checkUrl =
++        try
++        {
++
++            // Resolve one existing identity before any activation side effect.
++            string checkUrl =
++                url
++                + "?mosque_id=eq."
++                + mosqueId
++                + "&imam_id=eq."
++                + imamId
++                + "&select=id&order=id.desc&limit=1";
++
++            UnityWebRequest checkRequest =
++                UnityWebRequest.Get(checkUrl);
++
++            checkRequest.timeout = 10;
++            checkRequest.SetRequestHeader("apikey", apiKey);
++            checkRequest.SetRequestHeader(
++                "Authorization",
++                "Bearer " + apiKey
++            );
++
++            yield return checkRequest.SendWebRequest();
++
++            if (checkRequest.result != UnityWebRequest.Result.Success)
++            {
++                broadcastDatabaseStartSucceeded = false;
++                if (GlobalUIManager.Instance != null)
++                {
++                    GlobalUIManager.Instance.HideLoading();
++                }
++
++                Debug.LogError(
++                    "[Broadcast] Failed to check existing session: "
++                    + checkRequest.error
++                );
++
++                Debug.LogError(checkRequest.downloadHandler.text);
++
++                broadcastStartRequestInProgress = false;
++                if (!isBroadcastStopping) RestoreStartUIAfterFailedStart();
++                yield break;
++            }
++
++            // Stop may have been pressed while the GET was in flight. In that
++            // case do not send a late PATCH/POST that reactivates a stopped session.
++            if (!isBroadcastStartingOrActive)
++            {
++                broadcastStartRequestInProgress = false;
++                yield break;
++            }
++
++            BroadcastSessionRecord[] sessions = null;
++            try { sessions = JsonHelper.FromJson<BroadcastSessionRecord>(checkRequest.downloadHandler.text); }
++            catch (Exception) { Debug.LogError("[Broadcast] Invalid session lookup response."); }
++            checkRequest.Dispose();
++            if (sessions == null)
++            {
++                broadcastStartRequestInProgress = false;
++                if (!isBroadcastStopping) RestoreStartUIAfterFailedStart();
++                yield break;
++            }
++
++            // Reactivate only the selected row, never all historical rows for this owner.
++            if (sessions != null && sessions.Length > 0)
++            {
++                activatedBroadcastSessionId = sessions[0].id.ToString(System.Globalization.CultureInfo.InvariantCulture);
++                yield return StartCoroutine(
++                    UpdateExistingBroadcastSession()
++                );
++            }
++            else
++            {
++                // Create one row when the lookup found no existing session.
++                yield return StartCoroutine(
++                    CreateNewBroadcastSession()
++                );
++            }
++
++            // StopBroadcastCoroutine waits for any in-flight activation to finish.
++        }
++        finally { broadcastStartRequestInProgress = false; }
++    }
++    private IEnumerator UpdateExistingBroadcastSession()
++    {
++        string json =
++            "{"
++            + "\"status\":\"active\""
++            + "}";
++
++        string updateUrl =
+             url
+             + "?mosque_id=eq."
+             + mosqueId
+             + "&imam_id=eq."
+             + imamId
+-            + "&select=id";
+-
+-        UnityWebRequest checkRequest =
+-            UnityWebRequest.Get(checkUrl);
+-
+-        checkRequest.timeout = 10;
+-        checkRequest.SetRequestHeader("apikey", apiKey);
+-        checkRequest.SetRequestHeader(
+-            "Authorization",
+-            "Bearer " + apiKey
+-        );
+-
+-        yield return checkRequest.SendWebRequest();
+-
+-        if (checkRequest.result != UnityWebRequest.Result.Success)
+-        {
+-            broadcastDatabaseStartSucceeded = false;
+-            if (GlobalUIManager.Instance != null)
+-            {
+-                GlobalUIManager.Instance.HideLoading();
+-            }
+-
+-            Debug.LogError(
+-                "[Broadcast] Failed to check existing session: "
+-                + checkRequest.error
+-            );
+-
+-            Debug.LogError(checkRequest.downloadHandler.text);
+-
+-            broadcastStartRequestInProgress = false;
+-            if (!isBroadcastStopping) RestoreStartUIAfterFailedStart();
+-            yield break;
+-        }
+-
+-        // Stop may have been pressed while the GET was in flight. In that
+-        // case do not send a late PATCH/POST that reactivates a stopped session.
+-        if (!isBroadcastStartingOrActive)
+-        {
+-            broadcastStartRequestInProgress = false;
+-            yield break;
+-        }
+-
+-        BroadcastSessionRecord[] sessions =
+-            JsonHelper.FromJson<BroadcastSessionRecord>(
+-                checkRequest.downloadHandler.text
+-            );
+-
+-        // إذا كانت هناك جلسة سابقة، نحدثها إلى active
+-        if (sessions != null && sessions.Length > 0)
+-        {
+-            yield return StartCoroutine(
+-                UpdateExistingBroadcastSession()
+-            );
+-        }
+-        else
+-        {
+-            // إذا لم توجد جلسة، ننشئ واحدة تلقائياً
+-            yield return StartCoroutine(
+-                CreateNewBroadcastSession()
+-            );
+-        }
+-
+-        // StopBroadcastCoroutine waits for any in-flight activation to finish.
+-        broadcastStartRequestInProgress = false;
+-    }
+-    private IEnumerator UpdateExistingBroadcastSession()
+-    {
+-        string json =
+-            "{"
+-            + "\"status\":\"active\""
+-            + "}";
+-
+-        string updateUrl =
+-            url
+-            + "?mosque_id=eq."
+-            + mosqueId
+-            + "&imam_id=eq."
+-            + imamId;
++            + "&id=eq." + UnityWebRequest.EscapeURL(activatedBroadcastSessionId);
+ 
+         UnityWebRequest request =
+             new UnityWebRequest(
+@@ -2229,6 +2202,7 @@
+         );
+ 
+         request.timeout = 10;
++        activationMayExist = true; // A timeout cannot prove that the server rejected activation.
+         yield return request.SendWebRequest();
+ 
+         if (request.result ==
+@@ -2313,6 +2287,7 @@
+         );
+ 
+         request.timeout = 10;
++        activationMayExist = true; // Retain unresolved creation if the response is lost.
+         yield return request.SendWebRequest();
+ 
+         if (request.result ==
+@@ -2348,14 +2323,31 @@
+             if (!isBroadcastStopping) RestoreStartUIAfterFailedStart();
+         }
+     }
++    /// <summary>
++    /// Stops acquisition once, then verifies publication and exact database teardown. The existing Stop
++    /// control retries unresolved cleanup; Start is restored only after both remote checks succeed.
++    /// </summary>
+     public void StopBroadcast()
+     {
+-        if (isBroadcastStopping || !isBroadcastStartingOrActive)
+-        {
+-            return;
+-        }
+-
+-        // Block new starts until the database has processed this stop.
++        if (isBroadcastStopping || (!isBroadcastStartingOrActive && !shutdownCleanupRequired))
++        {
++            return;
++        }
++
++        bool retry = shutdownCleanupRequired;
++        if (!retry)
++        {
++            shutdownMosqueId = mosqueId;
++            shutdownImamId = imamId;
++            shutdownBroadcastId = activatedBroadcastSessionId;
++            shutdownCapture = imamAudioCapture;
++            shutdownAudioHandled = false;
++            shutdownCaptureStopped = false;
++            shutdownPublicationConfirmed = false;
++            shutdownDatabaseConfirmed = false;
++        }
++        // Preserve the old identity until verified cleanup; a retry cannot become a new broadcast.
++        shutdownCleanupRequired = true;
+         broadcastStartupGeneration++;
+         isBroadcastStopping = true;
+         isBroadcastStartingOrActive = false;
+@@ -2365,30 +2357,33 @@
+ 
+         UpdateBroadcastScheduleCard();
+ 
+-        if (startButton != null) startButton.SetActive(true);
+-        if (stopButton != null) stopButton.SetActive(false);
+-        if (GlobalUIManager.Instance != null) GlobalUIManager.Instance.HideLoading();
+-
+-        if (useAzureSTT && imamSTT != null)
+-        {
+-            imamSTT.StopListening();
+-        }
+-
+-        // Also cancel a capture that is still starting rather than checking
+-        // only IsRecording. StopCapture must be safe for this component.
+-        if (imamAudioCapture != null)
+-        {
+-            imamAudioCapture.StopCapture(deferPublicationStop: true);
+-        }
+-        else
+-        {
+-            Debug.LogError(
+-                "ImamAudioCapture is not assigned in ImamBroadcastSessionManager."
+-            );
++        if (startButton != null) startButton.SetActive(false);
++        if (stopButton != null) stopButton.SetActive(true);
++        if (GlobalUIManager.Instance != null)
++        {
++            GlobalUIManager.Instance.HideNoInternet();
++            GlobalUIManager.Instance.AcquireLoading(this);
++            GlobalUIManager.Instance.ShowLoading("جاري إيقاف البث...");
++        }
++
++        try
++        {
++            if (!retry && useAzureSTT && imamSTT != null) imamSTT.StopListening();
++            // Stop acquisition once; only an acquisition failure requires repeating this step.
++            if (!shutdownCaptureStopped && shutdownCapture != null)
++            {
++                shutdownCapture.StopCapture(deferPublicationStop: true);
++                shutdownCaptureStopped = !shutdownCapture.IsRecording && !shutdownCapture.IsStarting;
++            }
++        }
++        catch (Exception exception)
++        {
++            // Still run bounded remote cleanup and release loading, but do not permit another Start.
++            Debug.LogError("[Broadcast Stop] Capture stop unconfirmed: " + exception.GetType().Name);
+         }
+ 
+         // Final callbacks must be published while the session is still active.
+-        StartCoroutine(StopBroadcastCoroutine(broadcastStartupGeneration));
++        shutdownAttempt = StartCoroutine(RunShutdownAttempt(broadcastStartupGeneration));
+         Debug.Log("Broadcast stop requested");
+     }
+ 
+@@ -2396,7 +2391,8 @@
+     // Imam objects. Final audio drains before END_BROADCAST and the DB PATCH.
+     /// <summary>
+     /// Provides the lifecycle completion boundary used by logout and scene-exit callers. Waiting covers
+-    /// the existing bounded stop sequence; it is not a delivery acknowledgement from every Worshipper.
++    /// the bounded stop attempt. Callers must check IsBroadcastShutdownComplete before navigating or
++    /// clearing credentials; this boundary does not acknowledge delivery to every Worshipper.
+     /// </summary>
+     public IEnumerator StopBroadcastAndWait()
+     {
+@@ -2412,7 +2408,11 @@
+     private IEnumerator StopBroadcastForSceneExit()
+     {
+         try { yield return StopBroadcastForSceneExitInternal(); }
+-        finally { sceneExitStopPending = false; }
++        finally
++        {
++            sceneExitStopPending = false;
++            if (!IsBroadcastShutdownComplete) sceneExitInProgress = false;
++        }
+     }
+ 
+     private IEnumerator StopBroadcastForSceneExitInternal()
+@@ -2471,131 +2471,6 @@
+             );
+         }
+     }
+-
+-    /// <summary>
+-    /// Performs bounded audio drain before the terminal Worshipper notification, then waits for server
+-    /// publication stop and deactivates database state. Generation checks reject stale cleanup;
+-    /// incomplete drain is reported rather than described as fully recognized final audio.
+-    /// </summary>
+-    private IEnumerator StopBroadcastCoroutine(int generation)
+-    {
+-        ImamAudioCaptureManager stoppingCapture = imamAudioCapture;
+-        if (stoppingCapture != null)
+-            yield return stoppingCapture.WaitForBroadcastAudioDrain(sceneExitInProgress ? SceneExitDrainTimeoutSeconds : 70f);
+-        if (generation != broadcastStartupGeneration) yield break;
+-        if (stoppingCapture != null && !stoppingCapture.LastBroadcastAudioDrainSucceeded)
+-            Debug.LogWarning("[Broadcast Stop] Final audio not fully confirmed; sending terminal notification after bounded failure.");
+-        SendEndBroadcastToWorshippers();
+-        if (stoppingCapture != null)
+-            yield return stoppingCapture.WaitForServerQuranPublishingStop();
+-        if (generation != broadcastStartupGeneration) yield break;
+-        // Wait for any already-sent activation PATCH/POST to complete, so
+-        // Stop cannot be undone by its later response.
+-        while (broadcastStartRequestInProgress)
+-        {
+-            yield return null;
+-        }
+-
+-        string updateUrl =
+-            url
+-            + "?mosque_id=eq."
+-            + mosqueId
+-            + "&imam_id=eq."
+-            + imamId
+-            + "&status=eq.active";
+-
+-        if (generation != broadcastStartupGeneration) yield break;
+-        if (!string.IsNullOrEmpty(activatedBroadcastSessionId))
+-            updateUrl += "&id=eq." + UnityWebRequest.EscapeURL(activatedBroadcastSessionId);
+-
+-        string json =
+-            "{"
+-            + "\"status\":\"inactive\""
+-            + "}";
+-
+-        UnityWebRequest request =
+-            new UnityWebRequest(
+-                updateUrl,
+-                "PATCH"
+-            );
+-
+-        byte[] bodyRaw =
+-            System.Text.Encoding.UTF8.GetBytes(
+-                json
+-            );
+-
+-        request.uploadHandler =
+-            new UploadHandlerRaw(bodyRaw);
+-
+-        request.downloadHandler =
+-            new DownloadHandlerBuffer();
+-
+-        request.SetRequestHeader(
+-            "Content-Type",
+-            "application/json"
+-        );
+-
+-        request.SetRequestHeader(
+-            "apikey",
+-            apiKey
+-        );
+-
+-        request.SetRequestHeader(
+-            "Authorization",
+-            "Bearer " + apiKey
+-        );
+-
+-        request.SetRequestHeader(
+-            "Prefer",
+-            "return=representation"
+-        );
+-
+-        request.timeout = 5;
+-        yield return request.SendWebRequest();
+-        if (generation != broadcastStartupGeneration) { request.Dispose(); yield break; }
+-
+-        if (request.result ==
+-            UnityWebRequest.Result.Success)
+-        {
+-            Debug.Log(
+-                "Broadcast Stopped in DB!"
+-            );
+-
+-            Debug.Log(
+-                request.downloadHandler.text
+-            );
+-
+-            // END_BROADCAST was sent once after bounded audio finalization.
+-
+-            if (prayerStateManager != null)
+-            {
+-                prayerStateManager
+-                    .ResetForNewBroadcast();
+-            }
+-            else
+-            {
+-                Debug.LogWarning(
+-                    "PrayerStateManager is not assigned in ImamBroadcastSessionManager."
+-                );
+-            }
+-        }
+-        else
+-        {
+-            Debug.LogError(
+-                "Stop Broadcast Error: "
+-                + request.error
+-            );
+-
+-            Debug.LogError(
+-                request.downloadHandler.text
+-            );
+-        }
+-
+-        request.Dispose();
+-        broadcastDatabaseStartSucceeded = false;
+-        isBroadcastStopping = false;
+-    }
+-
+ 
+     [Header("RC1 Prayer Context")]
+     [SerializeField] private ImamScheduleDataManager broadcastScheduleDataManager;
+--- Assets/Authentication/Scripts/Global/GlobalUIManager.cs
++++ Assets/Authentication/Scripts/Global/GlobalUIManager.cs
+@@ -22,6 +22,7 @@
+     private Vector3 originalScale;
+     private bool isLoading = false;
+     private MonoBehaviour loadingOwner;
++    private int warningVersion;
+ 
+     public void AcquireLoading(MonoBehaviour owner)
+     {
+@@ -187,6 +188,7 @@
+ 
+     public void ShowNoInternet(string message = "لا يوجد اتصال بالإنترنت")
+     {
++        warningVersion++;
+         Debug.Log("NO INTERNET PANEL SHOULD SHOW");
+         // --- إضافة: السطر المسؤول عن إظهار النص على النظارة ---
+ 
+@@ -213,12 +215,28 @@
+ 
+     public void HideNoInternet()
+     {
++        warningVersion++;
+         // --- إضافة: مسح التنبيه من النظارة عند عودة الإنترنت ---
+         if (noInternetPanel != null)
+ 
+             noInternetPanel.SetActive(false);
+     }
+ 
++    /// <summary>
++    /// Reuses the existing warning panel for a bounded operation failure. It must uncover the current
++    /// controls for retry, without dismissing a newer warning or an actual Internet-loss notification.
++    /// </summary>
++    public void ShowTransientWarning(string message)
++    {
++        ShowNoInternet(message);
++        StartCoroutine(HideTransientWarning(warningVersion));
++    }
++
++    private System.Collections.IEnumerator HideTransientWarning(int version)
++    {
++        yield return new WaitForSecondsRealtime(6f);
++        if (version == warningVersion && !isInternetLost) HideNoInternet();
++    }
+     public void LoadSceneWithLoading(string sceneName, string message )
+ {   if(message == null)
+       message = "جاري تحميل الصفحة...";
+--- Assets/Authentication/Scripts/ProfileSc/ima/ProfileManager.cs
++++ Assets/Authentication/Scripts/ProfileSc/ima/ProfileManager.cs
+@@ -564,6 +564,7 @@
+         StartCoroutine(LogoutAfterBroadcastStop());
+     }
+ 
++    /// <summary>Clears authentication only after remote broadcast cleanup is confirmed; failures remain retryable.</summary>
+     private IEnumerator LogoutAfterBroadcastStop()
+     {
+         Debug.Log("LOGOUT BUTTON PRESSED");
+@@ -573,6 +574,12 @@
+ 
+         ImamBroadcastSessionManager broadcast = FindFirstObjectByType<ImamBroadcastSessionManager>();
+         if (broadcast != null) yield return broadcast.StopBroadcastAndWait();
++        // Keep the original owner credentials available for an unresolved cleanup retry.
++        if (broadcast != null && !broadcast.IsBroadcastShutdownComplete)
++        {
++            logoutInProgress = false;
++            yield break;
++        }
+ 
+         PlayerPrefs.SetInt("just_logged_out", 1);
+         PlayerPrefs.SetInt("is_logged_in", 0);
+--- Assets/Authentication/Scripts/STT/ImamAudioCaptureManager.cs
++++ Assets/Authentication/Scripts/STT/ImamAudioCaptureManager.cs
+@@ -157,6 +157,9 @@
+     private int publishingStopGeneration;
+     private const float PublishingStopTimeoutSeconds = 10f;
+     public bool IsServerQuranPublishingStopPending => publishingStopPending;
++    private bool publishingStopConfirmed;
++    /// <summary>No attempted registration needs teardown; otherwise only an exact stopped ACK confirms it.</summary>
++    public bool IsServerQuranPublishingStopConfirmed => !publishingRegistrationAttempted || publishingStopConfirmed;
+ 
+     [Serializable]
+     private class PublishingSessionResponse
+@@ -176,8 +179,8 @@
+         public string broadcast_id;
+     }
+ 
+-    // Called only after the existing database activation succeeded. Failure
+-    // keeps the original Unity publisher; it never blocks microphone readiness.
++    // Called after exact database activation. Unified Prayer Context requires confirmed registration;
++    // legacy callers retain their existing Unity publication fallback.
+     /// <summary>
+     /// Requests publication ownership for the exact reset-issued audio session, selected mosque and
+     /// Unity-activated broadcast. User-token preflight does not replace server authentication. Existing
+@@ -202,6 +205,7 @@
+         publishingBroadcastSessionId = broadcastId;
+         publishingMosqueId = mosque;
+         publishingRegistrationAttempted = true;
++        publishingStopConfirmed = false;
+         publishingRegistrationCancelled = false;
+         serverPublishingRegistered = false;
+         string sid = publishingAudioSessionId;
+@@ -413,11 +417,13 @@
+     }
+ 
+     /// <summary>
+-    /// Waits for scoped server publication teardown after audio drain. The existing Stop identity/proof
+-    /// protects against a late registration response reviving the owner.
++    /// Joins or retries bounded scoped teardown after audio drain. Completion alone is not success:
++    /// callers must check IsServerQuranPublishingStopConfirmed. Original proof cancels late registration.
+     /// </summary>
+     public IEnumerator WaitForServerQuranPublishingStop()
+     {
++        // A previous unconfirmed attempt may be retried without replacing its identity or proof.
++        if (!publishingStopPending && !IsServerQuranPublishingStopConfirmed) publishingStopRequested = false;
+         StopServerQuranPublishing();
+         int generation = publishingStopGeneration;
+         // Drain and HTTP cleanup each own a finite bound. Do not revoke the
+@@ -466,7 +472,9 @@
+                 if (result != null && result.success && result.session_id == sid &&
+                     result.broadcast_id == broadcastId && result.status == "stopped")
+                 {
+-                    Debug.Log("[QuranSession] Python publishing Stop acknowledged; audio drain continues unchanged.");
++                    if (publishingAudioSessionId == sid && publishingBroadcastSessionId == broadcastId)
++                        publishingStopConfirmed = true;
++                    Debug.Log("[QuranSession] Exact Python publishing Stop acknowledged.");
+                     yield break;
+                 }
+                 if (request.responseCode == 404) break;
+@@ -906,6 +914,7 @@
+             publishingBroadcastSessionId = "";
+             publishingMosqueId = "";
+             publishingStopRequested = false;
++            publishingStopConfirmed = false;
+             publishingStopPending = false;
+             publishingStopGeneration++;
+             isServerReady = true;
+--- /dev/null
++++ Assets/Authentication/Scripts/Broadcast/ImamBroadcastShutdown.cs
+@@ -0,0 +1,228 @@
++using System;
++using System.Collections;
++using System.Collections.Generic;
++using Newtonsoft.Json.Linq;
++using UnityEngine;
++using UnityEngine.Networking;
++
++public partial class ImamBroadcastSessionManager
++{
++    private bool activationMayExist;
++    private bool shutdownCleanupRequired;
++    private bool shutdownAudioHandled;
++    private bool shutdownCaptureStopped;
++    private bool shutdownDatabaseConfirmed;
++    private bool shutdownPublicationConfirmed;
++    private string shutdownMosqueId;
++    private string shutdownImamId;
++    private string shutdownBroadcastId;
++    private ImamAudioCaptureManager shutdownCapture;
++    private Coroutine shutdownAttempt;
++
++    /// <summary>
++    /// Disabling the coordinator releases its overlay without declaring success. Remote work may have
++    /// completed without a response, so the same retained identity must be reconciled by the next Stop.
++    /// </summary>
++    private void SuspendShutdownAttempt()
++    {
++        if (!isBroadcastStopping) return;
++        if (shutdownAttempt != null) StopCoroutine(shutdownAttempt);
++        shutdownAttempt = null;
++        isBroadcastStopping = false;
++        shutdownCleanupRequired = true;
++        GlobalUIManager.Instance?.ReleaseLoading(this);
++    }
++
++    /// <summary>
++    /// Acquisition must be stopped and both remote checks confirmed before navigation clears credentials
++    /// or Start replaces the session. Incomplete final audio is reported separately from remote teardown.
++    /// </summary>
++    public bool IsBroadcastShutdownComplete => !isBroadcastStartingOrActive && !isBroadcastStopping &&
++        !shutdownCleanupRequired && !broadcastStartRequestInProgress && !activationMayExist;
++
++    /// <summary>
++    /// Runs bounded cleanup with exception-safe UI release. The retained identity belongs to the old
++    /// session until both remote checks succeed; retries must never target a later selection or owner.
++    /// </summary>
++    private IEnumerator RunShutdownAttempt(int generation)
++    {
++        var work = new Stack<IEnumerator>();
++        work.Push(StopBroadcastCoroutine(generation));
++        bool failed = false;
++        try
++        {
++            while (work.Count > 0)
++            {
++                object next = null;
++                bool moved = false;
++                try
++                {
++                    moved = work.Peek().MoveNext();
++                    if (moved) next = work.Peek().Current;
++                }
++                catch (Exception exception)
++                {
++                    // Do not log request bodies or credentials from a failed transport operation.
++                    Debug.LogError("[Broadcast Stop] Cleanup interrupted: " + exception.GetType().Name);
++                    failed = true;
++                    break;
++                }
++                if (!moved)
++                {
++                    (work.Pop() as IDisposable)?.Dispose();
++                    continue;
++                }
++                if (next is IEnumerator nested) work.Push(nested);
++                else yield return next;
++            }
++        }
++        finally
++        {
++            while (work.Count > 0) (work.Pop() as IDisposable)?.Dispose();
++            isBroadcastStopping = false;
++            bool complete = !failed && shutdownCaptureStopped && shutdownPublicationConfirmed && shutdownDatabaseConfirmed;
++            bool audioIncomplete = shutdownCapture != null && !shutdownCapture.LastBroadcastAudioDrainSucceeded;
++            if (complete && prayerStateManager != null)
++            {
++                try { prayerStateManager.ResetForNewBroadcast(); }
++                catch (Exception exception)
++                {
++                    complete = false;
++                    Debug.LogError("[Broadcast Stop] Local reset unconfirmed: " + exception.GetType().Name);
++                }
++            }
++            shutdownCleanupRequired = !complete;
++            if (complete)
++            {
++                activationMayExist = false;
++                broadcastDatabaseStartSucceeded = false;
++                activatedBroadcastSessionId = "";
++                shutdownBroadcastId = shutdownMosqueId = shutdownImamId = null;
++                shutdownCapture = null;
++                Debug.Log("[Broadcast Stop] Publication stopped and exact database session inactive.");
++            }
++            if (startButton != null) startButton.SetActive(complete);
++            if (stopButton != null) stopButton.SetActive(!complete);
++            GlobalUIManager.Instance?.ReleaseLoading(this);
++            if (complete && audioIncomplete)
++                GlobalUIManager.Instance?.ShowTransientWarning("تم إيقاف البث، لكن لم يتم تأكيد اكتمال معالجة الصوت الأخير.");
++            if (!complete)
++            {
++                // The existing panel briefly explains the failure, then exposes Stop for retry.
++                string message = activationMayExist && !broadcastStartRequestInProgress && string.IsNullOrEmpty(shutdownBroadcastId)
++                    ? "تعذر تحديد رقم جلسة البث. يلزم التحقق من الجلسة قبل بدء بث جديد."
++                    : "لم يتم تأكيد إيقاف البث. تحقق من الاتصال ثم اضغط إيقاف البث لإعادة المحاولة.";
++                GlobalUIManager.Instance?.ShowTransientWarning(message);
++                Debug.LogWarning("[Broadcast Stop] Cleanup unconfirmed; Start remains blocked. Retry Stop.");
++            }
++        }
++    }
++
++    /// <summary>
++    /// Preserves final-audio ordering and sends END once. Retries skip drain/END and repeat only
++    /// unconfirmed remote checks. Database cleanup still runs when publication teardown is unconfirmed.
++    /// </summary>
++    private IEnumerator StopBroadcastCoroutine(int generation)
++    {
++        if (!shutdownAudioHandled)
++        {
++            if (shutdownCapture != null)
++                yield return shutdownCapture.WaitForBroadcastAudioDrain(sceneExitInProgress ? SceneExitDrainTimeoutSeconds : 70f);
++            if (generation != broadcastStartupGeneration) yield break;
++            if (shutdownCapture != null && !shutdownCapture.LastBroadcastAudioDrainSucceeded)
++                Debug.LogWarning("[Broadcast Stop] Final audio incomplete; bounded remote cleanup continues.");
++            shutdownAudioHandled = true;
++            SendEndBroadcastToWorshippers();
++        }
++
++        if (!shutdownPublicationConfirmed)
++        {
++            if (shutdownCapture != null)
++            {
++                yield return shutdownCapture.WaitForServerQuranPublishingStop();
++                shutdownPublicationConfirmed = shutdownCapture.IsServerQuranPublishingStopConfirmed;
++            }
++            // A missing capture component cannot attest publication teardown.
++        }
++        if (generation != broadcastStartupGeneration) yield break;
++
++        // An activation already sent before Stop must settle before the exact row is deactivated.
++        float deadline = Time.realtimeSinceStartup + 25f;
++        while (broadcastStartRequestInProgress && Time.realtimeSinceStartup < deadline) yield return null;
++        if (broadcastStartRequestInProgress) yield break;
++        if (string.IsNullOrEmpty(shutdownBroadcastId)) shutdownBroadcastId = activatedBroadcastSessionId;
++        if (!activationMayExist)
++        {
++            shutdownDatabaseConfirmed = true;
++            yield break;
++        }
++        if (!shutdownDatabaseConfirmed)
++            yield return DeactivateExactShutdownSession();
++    }
++
++    /// <summary>
++    /// Uses an exact owner/session filter and verifies the persisted inactive row. Lost responses and
++    /// already-inactive retries are reconciled by GET; empty or mismatched results never authorize Start.
++    /// Missing identity fails closed instead of deactivating every broadcast for the mosque.
++    /// </summary>
++    private IEnumerator DeactivateExactShutdownSession()
++    {
++        if (string.IsNullOrEmpty(shutdownBroadcastId) || string.IsNullOrEmpty(shutdownMosqueId) ||
++            string.IsNullOrEmpty(shutdownImamId)) yield break;
++        string exactUrl = url + "?id=eq." + UnityWebRequest.EscapeURL(shutdownBroadcastId) +
++            "&mosque_id=eq." + UnityWebRequest.EscapeURL(shutdownMosqueId) +
++            "&imam_id=eq." + UnityWebRequest.EscapeURL(shutdownImamId);
++        for (int attempt = 0; attempt < 2 && !shutdownDatabaseConfirmed; attempt++)
++        {
++            using (var patch = new UnityWebRequest(exactUrl + "&status=eq.active", "PATCH"))
++            {
++                patch.uploadHandler = new UploadHandlerRaw(System.Text.Encoding.UTF8.GetBytes("{\"status\":\"inactive\"}"));
++                patch.downloadHandler = new DownloadHandlerBuffer();
++                SetShutdownHeaders(patch);
++                patch.SetRequestHeader("Content-Type", "application/json");
++                patch.SetRequestHeader("Prefer", "return=representation");
++                yield return patch.SendWebRequest();
++                shutdownDatabaseConfirmed = patch.result == UnityWebRequest.Result.Success &&
++                    IsExactInactiveSession(patch.downloadHandler.text, shutdownBroadcastId, shutdownMosqueId, shutdownImamId);
++            }
++            if (shutdownDatabaseConfirmed) yield break;
++            using (var get = UnityWebRequest.Get(exactUrl + "&select=id,mosque_id,imam_id,status"))
++            {
++                SetShutdownHeaders(get);
++                yield return get.SendWebRequest();
++                shutdownDatabaseConfirmed = get.result == UnityWebRequest.Result.Success &&
++                    IsExactInactiveSession(get.downloadHandler.text, shutdownBroadcastId, shutdownMosqueId, shutdownImamId);
++            }
++            if (!shutdownDatabaseConfirmed && attempt == 0) yield return new WaitForSecondsRealtime(1f);
++        }
++    }
++
++    private void SetShutdownHeaders(UnityWebRequest request)
++    {
++        request.timeout = 5;
++        request.SetRequestHeader("apikey", apiKey);
++        request.SetRequestHeader("Authorization", "Bearer " + apiKey);
++    }
++
++    /// <summary>Accepts one inactive row with the original session, mosque and Imam identity.</summary>
++    internal static bool IsExactInactiveSession(string json, string broadcast, string mosque, string imam)
++    {
++        if (string.IsNullOrEmpty(broadcast) || string.IsNullOrEmpty(mosque) || string.IsNullOrEmpty(imam)) return false;
++        try
++        {
++            var rows = JArray.Parse(json);
++            if (rows.Count != 1 || !(rows[0] is JObject row)) return false;
++            return MatchesIdentity(row["id"], broadcast) && MatchesIdentity(row["mosque_id"], mosque) &&
++                MatchesIdentity(row["imam_id"], imam) && row["status"]?.Type == JTokenType.String &&
++                (string)row["status"] == "inactive";
++        }
++        catch (Newtonsoft.Json.JsonException) { return false; }
++        catch (ArgumentException) { return false; }
++    }
++
++    private static bool MatchesIdentity(JToken value, string expected)
++    {
++        return value != null && (value.Type == JTokenType.String || value.Type == JTokenType.Integer) &&
++            (string)value == expected;
++    }
++}

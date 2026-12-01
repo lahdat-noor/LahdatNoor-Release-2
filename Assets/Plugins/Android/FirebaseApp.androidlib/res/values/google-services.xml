@@ -1,0 +1,9 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/gcm_defaultSenderId,@string/google_storage_bucket,@string/project_id,@string/google_api_key,@string/google_crash_reporting_api_key,@string/google_app_id">
+  <string name="gcm_defaultSenderId" translatable="false">313413958960</string>
+  <string name="google_storage_bucket" translatable="false">lahdatnoor.firebasestorage.app</string>
+  <string name="project_id" translatable="false">lahdatnoor</string>
+  <string name="google_api_key" translatable="false">AIzaSyCfB2Oy0Pys1Ogk6O1U5iRqW9hfWTp-P8o</string>
+  <string name="google_crash_reporting_api_key" translatable="false">AIzaSyCfB2Oy0Pys1Ogk6O1U5iRqW9hfWTp-P8o</string>
+  <string name="google_app_id" translatable="false">1:313413958960:android:809b41c12f80be2e19dcf5</string>
+</resources>

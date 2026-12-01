@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "313413958960",
+    "project_id": "lahdatnoor",
+    "storage_bucket": "lahdatnoor.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:313413958960:android:809b41c12f80be2e19dcf5",
+        "android_client_info": {
+          "package_name": "com.DefaultCompany.MixedRealityTemplate"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCfB2Oy0Pys1Ogk6O1U5iRqW9hfWTp-P8o"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

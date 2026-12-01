@@ -1,0 +1,74 @@
+{
+  "backupDirectory": "C:\\Users\\ADMIN\\AppData\\Local\\Temp\\broadcast_shutdown_before_4u787oy9",
+  "existingSourceFiles": [
+    {
+      "path": "Assets/Authentication/Scripts/Annoucement/SceneNavigator.cs",
+      "beforeSha256": "944a2728314967696a2516b05eac8d546af2820bdc34eae291ac9b5264c79f03",
+      "afterSha256": "9678d1ea3bdd090d703403b94aa8356fb0231c3996ec92cd74b379275bac1499",
+      "baseline": "snapshot"
+    },
+    {
+      "path": "Assets/Authentication/Scripts/AutSc/LogoutManager.cs",
+      "beforeSha256": "0db6dd11980160f6e7c845c1751cf0ed41a72e3ee6901b860dde308b30cb31c9",
+      "afterSha256": "1644d81f98914f6cc6d2b61463cc0802bf37a8e43182387d1df48241c8a50cc4",
+      "baseline": "snapshot"
+    },
+    {
+      "path": "Assets/Authentication/Scripts/Broadcast/ImamBroadcastSessionManager.cs",
+      "beforeSha256": "919d998639c9f3b0901a036d88b0b73ec13597c122492d46555c7eec6f9fd522",
+      "afterSha256": "1325b86986b7a95c4c3b8598f265c8127139e2f1b637fa6df15091b4d2572519",
+      "baseline": "snapshot"
+    },
+    {
+      "path": "Assets/Authentication/Scripts/Global/GlobalUIManager.cs",
+      "beforeSha256": "6dcd04e1bbfc2586e9eaa0e6768c73e383e7c6c7d137132cdf9c5d44294955ef",
+      "afterSha256": "40f4321723c7b59a7aaff009c0b9196f45b7b3f1aafe0f67abbb66453440e17b",
+      "baseline": "logical reconstruction excluding only new warning members; not an original byte snapshot"
+    },
+    {
+      "path": "Assets/Authentication/Scripts/ProfileSc/ima/ProfileManager.cs",
+      "beforeSha256": "209cce7c6c2aa1e2a9082d41e227b05d90caddb8fc2649f55932edac912b5a60",
+      "afterSha256": "5a4a08890946cb7ce20569234b9bee7521f5258a13ce1acd712e59a01b58e794",
+      "baseline": "snapshot"
+    },
+    {
+      "path": "Assets/Authentication/Scripts/STT/ImamAudioCaptureManager.cs",
+      "beforeSha256": "09e0c6ff2a433368d442c7dc7898140e30c6fba1cdc65f6aae3aa8c6af5de8b2",
+      "afterSha256": "3f8b6c3b375fc1117a0fbc96aab3a592061e0a45fb58b445c4f17810971adc81",
+      "baseline": "snapshot"
+    }
+  ],
+  "newRuntimeSourceFiles": [
+    "Assets/Authentication/Scripts/Broadcast/ImamBroadcastShutdown.cs",
+    "Assets/Authentication/Scripts/Broadcast/ImamBroadcastShutdown.cs.meta"
+  ],
+  "preservedAudioMethods": [
+    {
+      "method": "public void StopCapture(bool deferPublicationStop)",
+      "unchanged": true,
+      "bodySha256": "1bffce9f59ede9303bc0c6dcbd542e0c38610d67cd4b8f5ad96a0c4d4650c03c"
+    },
+    {
+      "method": "public IEnumerator WaitForBroadcastAudioDrain(float timeoutSeconds)",
+      "unchanged": true,
+      "bodySha256": "01cc101bdf3ea59cf959997d90f3f74000e8ba948a629827cf6a69b6e83f016e"
+    },
+    {
+      "method": "private IEnumerator DrainBroadcastAudioAndComplete(int generation)",
+      "unchanged": true,
+      "bodySha256": "23ca3e95d492f09a3f2995419ec13a8f4dd4c6aeb13f037076cf2347b33c1d66"
+    },
+    {
+      "method": "private void CaptureRemainingAudioBeforeStop()",
+      "unchanged": true,
+      "bodySha256": "76293b504db7be8868a363017b2d55fbfff06daad84b463d8429ae04d61498e7"
+    }
+  ],
+  "tests": {
+    "offlineGroupsPassed": 24,
+    "applicationCompileErrors": 0,
+    "applicationCompileWarnings": 44,
+    "androidDeviceRun": false,
+    "liveRequests": false
+  }
+}
